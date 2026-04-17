@@ -1,0 +1,6 @@
+{
+  "name": "FRIDAY AI Assistant",
+  "description": "A smart, low-latency AI agent with real-time voice interaction and wake-word detection.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["AI Voice Interaction", "Real-time AI"]
+}
