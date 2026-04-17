@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState, useCallback } from 'react';
+import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { GoogleGenAI, Modality } from "@google/genai";
-import { Mic, MicOff, Settings, Volume2, VolumeX, Menu, Command, Sparkles, MessageSquare } from 'lucide-react';
+import { Mic, MicOff, Settings, Volume2, VolumeX, Menu, Command, Sparkles, Send, Mic as MicIcon } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 
 // --- Types ---
@@ -32,6 +32,8 @@ export default function App() {
   const [transcript, setTranscript] = useState('');
   const [aiResponse, setAiResponse] = useState('');
   const [showSettings, setShowSettings] = useState(false);
+  const [textInput, setTextInput] = useState('');
+  const [micError, setMicError] = useState<string | null>(null);
 
   const aiRef = useRef<any>(null);
   const sessionRef = useRef<any>(null);
@@ -42,6 +44,17 @@ export default function App() {
   const isPlayingRef = useRef(false);
 
   // --- Audio Utilities ---
+
+  // Ensure AudioContext is running
+  const ensureAudioContext = async () => {
+    if (!audioContextRef.current) {
+      audioContextRef.current = new AudioContext({ sampleRate: SAMPLE_RATE });
+    }
+    if (audioContextRef.current.state === 'suspended') {
+      await audioContextRef.current.resume();
+    }
+    return audioContextRef.current;
+  };
 
   // Convert Float32 to Int16 PCM Base64 safely
   const float32ToPcmBase64 = (buffer: Float32Array): string => {
@@ -63,7 +76,7 @@ export default function App() {
 
   // Play PCM Base64
   const playPcmBase64 = async (base64Data: string) => {
-    if (!audioContextRef.current) return;
+    const ctx = await ensureAudioContext();
     
     try {
       const binaryString = atob(base64Data);
@@ -103,10 +116,6 @@ export default function App() {
     source.buffer = buffer;
     source.connect(audioContextRef.current.destination);
     
-    // Visualize speaking level
-    const analyser = audioContextRef.current.createAnalyser();
-    source.connect(analyser);
-    
     source.onended = () => {
       processAudioQueue();
     };
@@ -117,11 +126,6 @@ export default function App() {
 
   const initFriday = useCallback(async () => {
     if (isInitialized) return;
-
-    // Check for selected API key as per environment guidelines
-    if ((window as any).aistudio && !(await (window as any).aistudio.hasSelectedApiKey())) {
-      await (window as any).aistudio.openSelectKey();
-    }
 
     try {
       const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
@@ -142,14 +146,18 @@ export default function App() {
           if (text.includes('friday')) {
             if (!wakeWordDetected) {
               setWakeWordDetected(true);
+              recognition.stop(); // Stop recognition before starting Live API stream
               startSession();
             }
           }
         };
 
-        recognition.onerror = (err: any) => console.error("Speech Recognition Error:", err);
+        recognition.onerror = (err: any) => {
+          if (err.error === 'no-speech') return;
+          console.error("Speech Recognition Error:", err);
+        };
         recognition.onend = () => {
-           if (isListening) recognition.start();
+           if (isListening && !sessionRef.current) recognition.start();
         };
         
         recognitionRef.current = recognition;
@@ -164,11 +172,34 @@ export default function App() {
 
   // --- Session Management ---
 
+  const handleTextSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!textInput.trim()) return;
+
+    if (!sessionRef.current) {
+      // If session isn't open, open it first
+      setWakeWordDetected(true);
+      recognitionRef.current?.stop();
+      await startSession();
+    }
+
+    // Wait a bit for session to be ready if it was just opened
+    setTimeout(() => {
+      if (sessionRef.current) {
+        sessionRef.current.sendRealtimeInput({
+          text: textInput.trim()
+        });
+        setTextInput('');
+      }
+    }, 500);
+  };
+
   const startSession = async () => {
     if (!aiRef.current) return;
 
     try {
       setStatus('listening');
+      await ensureAudioContext();
       
       const session = await aiRef.current.live.connect({
         model: "gemini-3.1-flash-live-preview",
@@ -187,20 +218,18 @@ export default function App() {
               setAiResponse(message.serverContent.modelTurn.parts[0].text);
             }
 
-            // Handle Transcriptions
-            if (message.serverContent?.modelTurn?.parts?.[0]?.text) {
-              setAiResponse(message.serverContent.modelTurn.parts[0].text);
-            }
-
             if (message.serverContent?.interrupted) {
               audioQueueRef.current = [];
-              // stop current playback if possible
             }
           },
           onerror: (err: any) => console.error("Session error:", err),
           onclose: () => {
             console.log("Friday is offline.");
             stopMicStreaming();
+            // Restart wake word recognition if still technically "listening"
+            if (isListening) {
+              recognitionRef.current?.start();
+            }
           }
         },
         config: {
@@ -210,7 +239,7 @@ export default function App() {
           },
           outputAudioTranscription: {},
           inputAudioTranscription: {},
-          systemInstruction: "You are FRIDAY, a highly advanced, intelligent, and human-friendly AI assistant. Your tone is sophisticated yet warm, efficient but empathetic. You speak directly to the user as if you were a human colleague. Never sound robotic. Act like JARVIS/FRIDAY from Iron Man but more accessible. Keep your responses concise yet meaningful. If the user just calls your name, acknowledge them with a classic 'At your service' or 'How can I help you today?'. You can understand natural language commands and context expertly.",
+          systemInstruction: "You are FRIDAY, a highly advanced AI. REPLY ONLY WITH VOICE. Your response will be synthesized into audio, so focus on natural speech patterns. If the user types to you, respond exactly as if they spoke to you. Your knowledge is vast, your tone is professional yet human. Do not include markdown or text-heavy formatting in your response.",
         },
       });
 
@@ -218,24 +247,25 @@ export default function App() {
     } catch (err) {
       console.error("Failed to start session:", err);
       setStatus('idle');
+      setWakeWordDetected(false);
+      if (isListening) recognitionRef.current?.start();
     }
   };
 
   const startMicStreaming = async () => {
+    setMicError(null);
     try {
+      // Relaxed constraints to support more devices and environments
       const stream = await navigator.mediaDevices.getUserMedia({ 
         audio: {
-          channelCount: 1,
-          sampleRate: SAMPLE_RATE,
           echoCancellation: true,
-          noiseSuppression: true
+          noiseSuppression: true,
+          autoGainControl: true
         } 
       });
       micStreamRef.current = stream;
 
-      const audioContext = new AudioContext({ sampleRate: SAMPLE_RATE });
-      audioContextRef.current = audioContext;
-      
+      const audioContext = await ensureAudioContext();
       const source = audioContext.createMediaStreamSource(stream);
       const processor = audioContext.createScriptProcessor(4096, 1, 1);
       
@@ -261,14 +291,22 @@ export default function App() {
         }
       };
 
-    } catch (err) {
+    } catch (err: any) {
       console.error("Mic access failed:", err);
+      let errorMsg = "Microphone access failed.";
+      if (err.name === 'NotFoundError' || err.name === 'DevicesNotFoundError') {
+        errorMsg = "No microphone detected. Please check your connection.";
+      } else if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
+        errorMsg = "Microphone access denied. Please allow camera/mic access in your browser.";
+      }
+      setMicError(errorMsg);
+      stopMicStreaming();
     }
   };
 
   const stopMicStreaming = () => {
     micStreamRef.current?.getTracks().forEach(t => t.stop());
-    audioContextRef.current?.close();
+    micStreamRef.current = null;
     sessionRef.current = null;
     setStatus('idle');
     setWakeWordDetected(false);
@@ -328,7 +366,37 @@ export default function App() {
 
       {/* Main Interface Container */}
       <main className="flex-1 flex flex-col items-center justify-center px-[60px] text-center relative z-10">
-        <div className="relative group cursor-pointer mb-10" onClick={toggleFriday}>
+        {/* Error Messaging */}
+        <AnimatePresence>
+          {micError && (
+            <motion.div
+              initial={{ opacity: 0, y: -10 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0 }}
+              className="mb-8 px-4 py-3 bg-red-50 border border-red-100 rounded-2xl flex items-center gap-3 text-red-600 max-w-md"
+            >
+              <VolumeX className="w-5 h-5 flex-shrink-0" />
+              <p className="text-sm font-medium">{micError}</p>
+              <button 
+                onClick={() => setMicError(null)}
+                className="ml-auto text-[10px] uppercase font-bold tracking-widest opacity-60 hover:opacity-100"
+              >
+                Dismiss
+              </button>
+            </motion.div>
+          )}
+        </AnimatePresence>
+
+        <div className="relative group cursor-pointer mb-10" onClick={() => {
+          if (isListening && !sessionRef.current) {
+            // Manual start if already online but session not active
+            setWakeWordDetected(true);
+            recognitionRef.current?.stop();
+            startSession();
+          } else {
+            toggleFriday();
+          }
+        }}>
           {/* Subtle Outer Rings for Interaction Feedback */}
           <motion.div 
             animate={getStatusVariant()}
@@ -338,13 +406,30 @@ export default function App() {
           
           {/* Main Visualizer Orb */}
           <div className="relative w-60 h-60 sm:w-80 sm:h-80 flex items-center justify-center">
+            {/* Audio Level Ring for Feedback */}
+            {isListening && sessionRef.current && (
+              <svg className="absolute inset-0 w-full h-full -rotate-90 pointer-events-none z-0">
+                <circle
+                  cx="50%"
+                  cy="50%"
+                  r="48%"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeDasharray="100 100"
+                  strokeDashoffset={100 - (audioLevel * 300)}
+                  className="text-ink/10 transition-all duration-75"
+                />
+              </svg>
+            )}
+
             <motion.div 
               animate={status === 'speaking' ? { scale: [1, 1.05, 1] } : { scale: 1 }}
               transition={{ repeat: Infinity, duration: 2 }}
               className="w-[240px] h-[240px] bg-ink rounded-full shadow-[0_0_80px_rgba(0,0,0,0.05)] flex items-center justify-center overflow-hidden"
             >
               <AnimatePresence mode="wait">
-                {status === 'listening' && (
+                {status === 'listening' ? (
                   <motion.div 
                     initial={{ opacity: 0 }}
                     animate={{ opacity: 1 }}
@@ -360,6 +445,12 @@ export default function App() {
                       />
                     ))}
                   </motion.div>
+                ) : (
+                   <motion.div 
+                    initial={{ opacity: 0 }}
+                    animate={{ opacity: 0.2 }}
+                    className="w-full h-full bg-gradient-to-tr from-white/20 to-transparent"
+                   />
                 )}
               </AnimatePresence>
             </motion.div>
@@ -368,7 +459,7 @@ export default function App() {
             <div className="absolute -bottom-5 bg-surface border border-border px-3 py-1.5 rounded-full flex items-center gap-2 shadow-sm">
               <div className={`w-1.5 h-1.5 rounded-full ${isListening ? 'bg-green-500 animate-pulse' : 'bg-red-500'}`} />
               <span className="text-[11px] font-semibold tracking-wider uppercase">
-                {isListening ? 'Neural Engine Active' : 'System Standby'}
+                {isListening ? (sessionRef.current ? 'Neural Link Active' : 'Neural Engine Ready') : 'System Standby'}
               </span>
             </div>
           </div>
@@ -376,14 +467,29 @@ export default function App() {
 
         {/* Dynamic Headings */}
         <h1 className="text-3xl font-normal tracking-tight mb-3">
-          {isListening ? '"Friday, how is my day looking?"' : 'At your service.'}
+          {isListening ? (sessionRef.current ? '"Tell me anything."' : '"Friday, alert me."') : 'At your service.'}
         </h1>
-        <p className="text-ink-dim text-lg max-w-[400px] leading-relaxed mb-10">
-          {isListening 
-            ? "Speak naturally. I'm listening for your voice, not your commands."
-            : "Click the orb to initialize FRIDAY and start our conversation."
-          }
-        </p>
+        
+        {/* Text Input Interface */}
+        <div className="w-full max-w-md mt-4 relative">
+          <form onSubmit={handleTextSubmit} className="relative">
+            <input 
+              type="text"
+              value={textInput}
+              onChange={(e) => setTextInput(e.target.value)}
+              placeholder={isListening ? "Type a message..." : "Initialize system first"}
+              disabled={!isListening}
+              className="w-full bg-surface border border-border rounded-full py-4 px-6 text-sm focus:outline-none focus:border-ink transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+            />
+            <button 
+              type="submit"
+              disabled={!isListening || !textInput.trim()}
+              className="absolute right-2 top-1/2 -translate-y-1/2 p-2 hover:bg-ink hover:text-white rounded-full transition-all disabled:opacity-0"
+            >
+              <Send className="w-4 h-4" />
+            </button>
+          </form>
+        </div>
 
         {/* Speaking Response Display */}
         <AnimatePresence>
@@ -392,7 +498,7 @@ export default function App() {
               initial={{ opacity: 0, y: 10 }}
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0 }}
-              className="mt-6 p-4 max-w-xl text-ink font-light italic text-xl"
+              className="mt-10 p-4 max-w-xl text-ink font-light italic text-xl leading-relaxed"
             >
               "{aiResponse}"
             </motion.div>
